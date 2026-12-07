@@ -1,8 +1,8 @@
 /**
  * service-worker.js — Vynta background service worker.
  *
- * API key is stored in chrome.storage.local via the Settings UI (BYOK).
- * It is passed in every message payload from the content script.
+ * API key (BYOK) is encrypted at rest with AES-256-GCM and only ever
+ * decrypted here, in the service worker. See "Encrypted API Key Store" below.
  */
 
 // ─── API Configuration ────────────────────────────────────────────────────────
@@ -91,11 +91,171 @@ async function getMarketRates() {
   return _cachedRates;
 }
 
+// ─── Encrypted API Key Store ──────────────────────────────────────────────────
+//
+// Everything stays on the user's device; no server is involved.
+//
+// • A random AES-256-GCM key is generated with Web Crypto as NON-EXTRACTABLE:
+//   it can encrypt/decrypt but its raw bytes can never be read back by any
+//   script. It lives in this extension's own IndexedDB (extension origin),
+//   which the Gmail page and content scripts cannot open.
+// • chrome.storage.local holds only { iv, ct } ciphertext, plus the last 4
+//   characters of the key so the Settings UI can show "…abcd".
+// • The plaintext key exists only transiently in this worker while an API
+//   request is being made. It is never sent back to the content script.
+//
+// Limitation (by design, since there is no passphrase): someone with full
+// access to the user's Chrome profile on disk could, with effort, recover the
+// wrapping key from IndexedDB. This protects against casual disk reads and
+// page/content-script access, not a fully compromised machine.
+
+const KEY_DB_NAME   = 'vynta-keystore';
+const KEY_DB_STORE  = 'keys';
+const WRAP_KEY_ID   = 'apiKeyWrappingKey';
+const ENC_STORE_KEY = 'vyntaApiKeyEnc';
+const LEGACY_KEY    = 'vyntaApiKey'; // pre-1.1 plaintext storage
+
+function openKeyDb() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(KEY_DB_NAME, 1);
+    req.onupgradeneeded = () => req.result.createObjectStore(KEY_DB_STORE);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror   = () => reject(req.error);
+  });
+}
+
+async function idbRequest(mode, fn) {
+  const db = await openKeyDb();
+  try {
+    return await new Promise((resolve, reject) => {
+      const tx  = db.transaction(KEY_DB_STORE, mode);
+      const req = fn(tx.objectStore(KEY_DB_STORE));
+      tx.oncomplete = () => resolve(req.result);
+      tx.onerror    = () => reject(tx.error);
+      tx.onabort    = () => reject(tx.error);
+    });
+  } finally {
+    db.close();
+  }
+}
+
+let _wrappingKeyPromise = null;
+
+function getWrappingKey() {
+  if (!_wrappingKeyPromise) {
+    _wrappingKeyPromise = (async () => {
+      const existing = await idbRequest('readonly', s => s.get(WRAP_KEY_ID));
+      if (existing) return existing;
+      const key = await crypto.subtle.generateKey(
+        { name: 'AES-GCM', length: 256 },
+        false, // non-extractable
+        ['encrypt', 'decrypt']
+      );
+      await idbRequest('readwrite', s => s.put(key, WRAP_KEY_ID));
+      return key;
+    })().catch(err => { _wrappingKeyPromise = null; throw err; });
+  }
+  return _wrappingKeyPromise;
+}
+
+function bytesToB64(bytes) {
+  let s = '';
+  for (const b of new Uint8Array(bytes)) s += String.fromCharCode(b);
+  return btoa(s);
+}
+
+function b64ToBytes(b64) {
+  return Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+}
+
+async function encryptAndStoreApiKey(plainKey) {
+  const wrapKey = await getWrappingKey();
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv },
+    wrapKey,
+    new TextEncoder().encode(plainKey)
+  );
+  await chrome.storage.local.set({
+    [ENC_STORE_KEY]: { v: 1, iv: bytesToB64(iv), ct: bytesToB64(ct), hint: plainKey.slice(-4) },
+  });
+  await chrome.storage.local.remove(LEGACY_KEY);
+}
+
+// One-time upgrade: encrypt any plaintext key saved by an older version.
+let _migrationPromise = null;
+
+function migrateLegacyKey() {
+  if (!_migrationPromise) {
+    _migrationPromise = (async () => {
+      const { [LEGACY_KEY]: legacy } = await chrome.storage.local.get(LEGACY_KEY);
+      if (typeof legacy === 'string' && legacy.trim()) {
+        await encryptAndStoreApiKey(legacy.trim());
+      } else if (legacy !== undefined) {
+        await chrome.storage.local.remove(LEGACY_KEY);
+      }
+    })().catch(err => { _migrationPromise = null; throw err; });
+  }
+  return _migrationPromise;
+}
+
+/** Returns the decrypted key, or '' if none is saved (or it can't be decrypted). */
+async function loadStoredApiKey() {
+  await migrateLegacyKey();
+  const { [ENC_STORE_KEY]: rec } = await chrome.storage.local.get(ENC_STORE_KEY);
+  if (!rec?.iv || !rec?.ct) return '';
+  try {
+    const wrapKey = await getWrappingKey();
+    const pt = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: b64ToBytes(rec.iv) },
+      wrapKey,
+      b64ToBytes(rec.ct)
+    );
+    return new TextDecoder().decode(pt);
+  } catch (_) {
+    // Wrapping key was lost (e.g. site data cleared) — ciphertext is now
+    // unrecoverable. Drop it so the UI asks the user to re-enter their key.
+    await chrome.storage.local.remove(ENC_STORE_KEY);
+    return '';
+  }
+}
+
+/** Safe-to-share status for the UI: never includes the key itself. */
+async function getApiKeyStatus() {
+  await migrateLegacyKey();
+  const { [ENC_STORE_KEY]: rec } = await chrome.storage.local.get(ENC_STORE_KEY);
+  return rec?.ct ? { hasKey: true, hint: rec.hint || '' } : { hasKey: false, hint: '' };
+}
+
 // ─── Message Handler ──────────────────────────────────────────────────────────
 
-chrome.runtime.onInstalled.addListener(() => {});
+chrome.runtime.onInstalled.addListener(() => { migrateLegacyKey().catch(() => {}); });
+chrome.runtime.onStartup.addListener(() => { migrateLegacyKey().catch(() => {}); });
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+function respondAsync(promise, sendResponse) {
+  promise
+    .then(data => { try { sendResponse({ ok: true, data }); } catch (_) { /* port closed */ } })
+    .catch(err => { try { sendResponse({ ok: false, error: err.message }); } catch (_) { /* port closed */ } });
+  return true;
+}
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  // Only accept messages from this extension's own scripts.
+  if (sender.id !== chrome.runtime.id) return;
+
+  if (message.type === 'GET_API_KEY_STATUS') {
+    return respondAsync(getApiKeyStatus(), sendResponse);
+  }
+
+  if (message.type === 'SAVE_API_KEY') {
+    const key = String(message.payload?.apiKey ?? '').trim();
+    if (!key) {
+      sendResponse({ ok: false, error: 'Please paste an API key before saving.' });
+      return;
+    }
+    return respondAsync(encryptAndStoreApiKey(key).then(getApiKeyStatus), sendResponse);
+  }
+
   if (message.type === 'ANALYZE_DEAL') {
     analyzeDeal(message.payload)
       .then(data => {
@@ -108,24 +268,21 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
 
   if (message.type === 'TEST_CONNECTION') {
-    testConnection(message.payload?.apiKey)
-      .then(() => {
-        try { sendResponse({ ok: true }); } catch (_) {}
-      })
-      .catch(err => {
-        try { sendResponse({ ok: false, error: err.message }); } catch (_) {}
-      });
-    return true;
+    // Tests a freshly-typed key if one is given, otherwise the saved key.
+    return respondAsync(testConnection(message.payload?.apiKey), sendResponse);
   }
 });
 
 // ─── Core ─────────────────────────────────────────────────────────────────────
 
 /**
- * Validates the API key forwarded from the content script.
+ * Returns the key to use: an explicitly provided one (Test button with a
+ * newly-typed key) or the decrypted saved key.
  */
-function resolveApiKey(payloadKey) {
-  const key = payloadKey;
+async function resolveApiKey(payloadKey) {
+  const key = (typeof payloadKey === 'string' && payloadKey.trim())
+    ? payloadKey.trim()
+    : await loadStoredApiKey();
   if (!key || key === 'YOUR_API_KEY_HERE') {
     throw new Error(
       'Action Required: Please enter your Anthropic API Key in Settings to begin.'
@@ -161,7 +318,7 @@ function humaniseApiError(status, rawMsg) {
  * Makes the smallest possible API call to verify a key is valid and has credits.
  */
 async function testConnection(apiKey) {
-  const key = resolveApiKey(apiKey);
+  const key = await resolveApiKey(apiKey);
 
   const controller = new AbortController();
   const timeoutId  = setTimeout(() => controller.abort(), 15000); // 15s timeout for test
@@ -200,9 +357,9 @@ async function testConnection(apiKey) {
   // Success — key is valid and has credits
 }
 
-async function analyzeDeal({ subject, body, redFlags, rateProfile, apiKey }) {
+async function analyzeDeal({ subject, body, redFlags, rateProfile }) {
   // ── Resolve & validate API key ──
-  const key = resolveApiKey(apiKey);
+  const key = await resolveApiKey(); // always the saved, encrypted key
 
   const cleanBody = (body ?? '').trim();
 

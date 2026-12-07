@@ -154,7 +154,7 @@ function _buildPanel() {
     </main>
 
     <footer class="vynta-footer">
-      Vynta v1.0 · AI Deal Agent
+      Vynta v1.1 · AI Deal Agent
     </footer>
   `;
 

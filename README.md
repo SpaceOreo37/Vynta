@@ -2,7 +2,7 @@
 
 > A 2026-ready AI agent that lives in your browser to help you negotiate better, safer, and more profitable brand deals. Built for the modern creator-entrepreneur, it transforms your Gmail into a professional talent agency, ensuring you never leave money on the table or your identity at risk.
 
-![Version](https://img.shields.io/badge/version-1.0.0-blue)
+![Version](https://img.shields.io/badge/version-1.1.0-blue)
 ![Manifest](https://img.shields.io/badge/manifest-v3-brightgreen)
 ![License](https://img.shields.io/badge/license-MIT-lightgrey)
 
@@ -161,7 +161,7 @@ cd vynta
 
 **2. Add your API key**
 
-Click the **⚙** icon inside the Vynta sidebar → scroll to **AI Configuration** → paste your Anthropic API key → **Save Key**. Your key is stored locally in `chrome.storage.local` and never sent anywhere except directly to the Anthropic API.
+Click the **⚙** icon inside the Vynta sidebar → scroll to **AI Configuration** → paste your Anthropic API key → **Save Key**. Your key is encrypted (AES-256-GCM) and stored only on your device, and is never sent anywhere except directly to the Anthropic API.
 
 **3. Load the extension**
 
@@ -218,7 +218,10 @@ A score of **9.0–10.0** requires: Offer Multiplier ≥ 1.5×, at least one val
 
 - All processing happens locally in your browser
 - Email text is sent only to the Anthropic API using **your own API key** — no Vynta server ever sees it
-- Your API key and Rate Card are stored in `chrome.storage.local` — never transmitted to any Vynta server
+- Your API key is **encrypted at rest** with AES-256-GCM via the browser's Web Crypto API. The encryption key is generated on your device as *non-extractable* (scripts can use it but never read it) and kept in the extension's private IndexedDB; only ciphertext is written to `chrome.storage.local`
+- The key is decrypted only inside the extension's background service worker at the moment of an API call — it is never exposed to the Gmail page or the content script
+- Limitation: there's no passphrase, so this protects against casual disk reads and page-level scripts, not against someone with full control of your computer
+- Your Rate Card and deal history are stored in `chrome.storage.local` — nothing is ever transmitted to any Vynta server (there isn't one)
 
 ---
 

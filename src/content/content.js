@@ -58,21 +58,40 @@
 
   // ── API Key storage ──────────────────────────────────────────────────────
 
-  let _cachedApiKey = null; // in-memory cache so we don't hit storage on every render
+  // The key is encrypted at rest and only decrypted inside the service worker.
+  // This script never holds the saved key — it only learns whether one exists
+  // and its last 4 characters (for the "…abcd" hint in Settings).
 
-  function loadApiKey() {
+  let _cachedKeyStatus = null; // { hasKey, hint }
+
+  function getApiKeyStatus() {
     return new Promise(resolve => {
-      if (_cachedApiKey !== null) { resolve(_cachedApiKey); return; }
-      chrome.storage.local.get(['vyntaApiKey'], result => {
-        _cachedApiKey = result.vyntaApiKey || '';
-        resolve(_cachedApiKey);
+      if (_cachedKeyStatus !== null) { resolve(_cachedKeyStatus); return; }
+      chrome.runtime.sendMessage({ type: 'GET_API_KEY_STATUS' }, resp => {
+        if (chrome.runtime.lastError || !resp?.ok) { resolve({ hasKey: false, hint: '' }); return; }
+        _cachedKeyStatus = resp.data;
+        resolve(_cachedKeyStatus);
       });
     });
   }
 
   function saveApiKey(key) {
-    _cachedApiKey = key;
-    return new Promise(resolve => chrome.storage.local.set({ vyntaApiKey: key }, resolve));
+    return new Promise((resolve, reject) => {
+      chrome.runtime.sendMessage({ type: 'SAVE_API_KEY', payload: { apiKey: key } }, resp => {
+        if (chrome.runtime.lastError) { reject(new Error(chrome.runtime.lastError.message)); return; }
+        if (!resp?.ok) { reject(new Error(resp?.error || 'Could not save key.')); return; }
+        _cachedKeyStatus = resp.data;
+        resolve(_cachedKeyStatus);
+      });
+    });
+  }
+
+  function applyKeyHint(input, status) {
+    if (!input) return;
+    input.value = '';
+    input.placeholder = status?.hasKey
+      ? `Saved & encrypted (…${status.hint}) — paste a new key to replace`
+      : 'sk-ant-api03-…';
   }
 
   // Extracts the first substantial dollar amount (≥$50) from email body for display.
@@ -1181,7 +1200,7 @@
 
       <footer class="footer">
         <div class="footer-top">
-          <span class="footer-wordmark">VYNTA · v1.0 · Community Edition</span>
+          <span class="footer-wordmark">VYNTA · v${esc(chrome.runtime.getManifest().version.replace(/\.0$/, ''))} · Community Edition</span>
           <button class="feedback-btn" id="neg-feedback-btn">💬 Give Feedback</button>
         </div>
         <span class="footer-tagline">Built by a student developer for the creator community.</span>
@@ -1284,7 +1303,7 @@
 
             <div class="api-privacy-note">
               <span class="api-privacy-icon">🔒</span>
-              <span>Your API key is stored locally on your device and is <strong>never sent to our servers</strong>. It is only transmitted directly to the Anthropic API when you run an analysis.</span>
+              <span>Your API key is <strong>encrypted (AES-256)</strong> and stored only on this device — there are no Vynta servers. It is only transmitted directly to the Anthropic API when you run an analysis.</span>
             </div>
 
           </div>
@@ -1368,8 +1387,15 @@
         _showKeyStatus(status, 'fail', '✗ Please paste an API key before saving.');
         return;
       }
-      await saveApiKey(key);
-      _showKeyStatus(status, 'ok', '✓ Key saved. Run a deal analysis to verify it works.');
+      let saved;
+      try {
+        saved = await saveApiKey(key);
+      } catch (err) {
+        _showKeyStatus(status, 'fail', '✗ ' + err.message);
+        return;
+      }
+      applyKeyHint(input, saved); // clear the plaintext from the page
+      _showKeyStatus(status, 'ok', '✓ Key encrypted and saved. Run a deal analysis to verify it works.');
       showToast('✓ API key saved');
       // Refresh gate state on analysis panel
       _refreshApiKeyGate();
@@ -1382,7 +1408,8 @@
       const status  = panel.querySelector('#sf-key-status');
       const key     = input?.value?.trim() || '';
 
-      if (!key) {
+      // Empty input → test the saved (encrypted) key inside the worker.
+      if (!key && !(await getApiKeyStatus()).hasKey) {
         _showKeyStatus(status, 'fail', '✗ Paste a key first.');
         return;
       }
@@ -1392,7 +1419,7 @@
       testBtn.className   = 'test-btn';
       _showKeyStatus(status, '', '');
 
-      chrome.runtime.sendMessage({ type: 'TEST_CONNECTION', payload: { apiKey: key } }, (resp) => {
+      chrome.runtime.sendMessage({ type: 'TEST_CONNECTION', payload: key ? { apiKey: key } : {} }, (resp) => {
         testBtn.disabled  = false;
         if (!isContextValid()) return;
         if (resp?.ok) {
@@ -1423,7 +1450,7 @@
   // Refreshes the analysis panel gate state based on current key + rate card.
   // Called after saving the key and every time the settings overlay closes.
   async function _refreshApiKeyGate() {
-    const key = await loadApiKey();
+    const key = (await getApiKeyStatus()).hasKey;
     if (!isContextValid() || !shadowRoot) return;
 
     const gateCard = shadowRoot.getElementById('neg-no-key-card');
@@ -1495,11 +1522,8 @@
       summary.classList.remove('hidden');
     }
 
-    // Pre-fill API key input (masked) if one is already saved
-    loadApiKey().then(key => {
-      const keyInput = panel.querySelector('#sf-api-key');
-      if (keyInput && key) keyInput.value = key;
-    });
+    // Never put the saved key back into the page — just show its last 4 chars
+    getApiKeyStatus().then(status => applyKeyHint(panel.querySelector('#sf-api-key'), status));
   }
 
   async function onSaveProfile(panel) {
@@ -1544,7 +1568,7 @@
     // If the AI button was gated by the rate card, unlock it now — but only
     // if an API key is also present (the key gate takes priority).
     if (newProfile.followerCount) {
-      loadApiKey().then(key => {
+      getApiKeyStatus().then(({ hasKey: key }) => {
         if (!isContextValid() || !shadowRoot) return;
         const aiBtn     = shadowRoot.getElementById('neg-ai-btn');
         const reqCard   = shadowRoot.getElementById('neg-profile-required');
@@ -1623,7 +1647,7 @@
     setVisible('neg-p2');
 
     // Gate order: API key must exist first, then Rate Card
-    loadApiKey().then(key => {
+    getApiKeyStatus().then(({ hasKey: key }) => {
       if (!isContextValid() || !shadowRoot) return;
 
       const aiBtn     = shadowRoot.getElementById('neg-ai-btn');
@@ -2226,9 +2250,9 @@
     if (btn) { btn.disabled = true; btn.textContent = 'Sending to AI…'; }
     showAILoading();
 
-    loadApiKey().then(apiKey => {
+    getApiKeyStatus().then(({ hasKey }) => {
       if (!isContextValid()) return;
-      if (!apiKey) {
+      if (!hasKey) {
         showError('Action Required: Please enter your Anthropic API Key in Settings to begin.');
         return;
       }
@@ -2241,7 +2265,7 @@
             body:        emailData.body,
             redFlags:    emailData.redFlags,
             rateProfile: rateProfile,
-            apiKey,
+            // No key here — the worker decrypts the saved key itself.
           },
         },
         (response) => {
